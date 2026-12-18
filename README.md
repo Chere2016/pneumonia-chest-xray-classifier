@@ -1,143 +1,113 @@
 # Pneumonia Detection from Chest X-Rays
 
-I built this project as part of my Master's coursework in Medical Image Classification. The goal was straightforward — can we train a CNN to reliably detect pneumonia from chest X-rays? The tricky part turned out to be not just the model itself, but everything around it: making sure the data split was actually clean, handling the fact that there are about 3× more pneumonia cases than normal ones, and figuring out why validation metrics kept spiking randomly during training.
+This model looks at a chest X-ray and says whether it shows pneumonia or a normal lung. I built it in PyTorch for a medical image classification course in my Master's.
 
-After six experiments and a lot of debugging, the best model reaches **AUC-ROC of 0.9932** on validation and catches **98.5% of all pneumonia cases** on the held-out test set — with only 6 missed diagnoses out of 409.
+The best model (Exp 5) finds **403 of 409 pneumonia cases (98.5% recall)** in a held-out test set of 582 X-rays. It also raises 22 false alarms on the 173 normal X-rays.
 
----
+In medical screening, missing a sick patient is worse than a false alarm, because a doctor checks every flagged image anyway. That is why I focused on recall (how many sick patients are found) and not only accuracy.
 
-## What's in this repo
+## Data
 
-```
-medical_classifier/
-├── src/
-│   ├── model.py        # The CNN architecture
-│   ├── dataset.py      # Data loading, augmentation, sampler
-│   ├── train.py        # Training loop + W&B logging
-│   └── evaluate.py     # Test set evaluation + visual outputs
-├── configs/            # One YAML file per experiment (Exp1–Exp6)
-├── scripts/            # Shell scripts to launch each training run
-└── models/             # Saved metrics, confusion matrices, eval reports
-```
+The dataset is the [Kaggle Chest X-Ray Pneumonia dataset](https://www.kaggle.com/datasets/paultimothymooney/chest-xray-pneumonia): 5,856 X-rays of children, labelled NORMAL or PNEUMONIA.
 
-Model weights are not committed here (they're too large for GitHub). They're available as W&B Artifacts — see the training dashboard link below.
+**A new split by patient.** Some patients have more than one X-ray. In the original Kaggle split, the same patient can appear in both training and test, so the model is tested on people it has already seen. `scripts/split_data.py` reads the patient ID from each file name and splits the patients 80/10/10 into train, validation and test. Each patient is in only one set.
 
----
+**Class imbalance.** There are about 3 times more pneumonia images than normal ones. A `WeightedRandomSampler` picks normal images more often, so batches are roughly balanced.
 
-## The Model
+**Preprocessing.** X-rays have different shapes. `scripts/preprocess_images.py` pads each image with black borders to make it square, then resizes it to 224x224. This keeps the lungs from being stretched.
 
-I kept the architecture intentionally simple. It's a custom CNN called `MedicalCNN` — four convolutional blocks followed by Global Average Pooling instead of a flat layer. GAP dramatically reduces the parameter count and forces the network to look at spatial patterns across the whole lung field rather than memorizing texture at specific pixel locations.
+**Augmentation.** Only random horizontal flips during training.
+
+## Model
+
+A small CNN written from scratch, called `MedicalCNN`, with about 422,000 parameters.
 
 ```
-Input (224×224×3)
-  → Conv Block ×4 (channels: 32 → 64 → 128 → 256)
-  → Global Average Pooling
-  → Linear(256→128) → Dropout(0.5)
-  → Linear(128→1) → Sigmoid
+Input X-ray (3 x 224 x 224)
+  -> 4 conv blocks, each: Conv 3x3 -> BatchNorm -> ReLU -> MaxPool
+     channels 32 -> 64 -> 128 -> 256
+  -> Global average pooling (one number per channel)
+  -> Linear 256 -> 128 -> ReLU -> Dropout 0.5
+  -> Linear 128 -> 1  (score for pneumonia)
 ```
 
-Each conv block is `Conv2d → BatchNorm → ReLU → MaxPool2d`. Total params: ~1.2M, which trains fast and generalizes well without needing pretrained weights.
+Global average pooling takes the average of each feature map instead of flattening it. This keeps the model small.
 
----
-
-## Data Pipeline
-
-The dataset is the [Kaggle Chest X-Ray Pneumonia dataset](https://www.kaggle.com/datasets/paultimothymooney/chest-xray-pneumonia) with 5,856 images from 3,189 unique patients.
-
-**The leakage problem.** The original Kaggle split had patients appearing in both train and test. That's a serious problem — the model would be evaluated on people it had already "seen". I rebuilt the entire split at the patient level (80/10/10), ensuring no patient appears in more than one set.
-
-**The imbalance problem.** The dataset has roughly 3× more pneumonia images than normal ones. I addressed this with two mechanisms working together: `WeightedRandomSampler` to balance batches during training, and `BCEWithLogitsLoss` with a `pos_weight=0.3598` to further correct the loss signal.
-
-**Preprocessing.** All images are padded to square (preserving aspect ratio) then resized to 224×224. This prevents the distortion you get from naive resizing on rectangular X-rays.
-
----
+During training, the model with the best validation AUC is saved.
 
 ## Experiments
 
-I ran six experiments, each targeting a specific problem I observed in the previous run.
+All six runs use the same model. I changed mostly the learning rate and how it goes down over time (the scheduler).
 
-| Exp | Scheduler | Val AUC | Test Recall | Test F1 | Missed |
-|-----|-----------|---------|-------------|---------|--------|
-| 1 | ReduceLROnPlateau (baseline) | 0.9929 | 0.8900 | 0.9309 | 45 |
-| 2 | ReduceLROnPlateau (fixed LR start) | 0.9903 | 0.8900 | 0.9309 | 45 |
-| 3 | ReduceLROnPlateau (gentler factor) | 0.9920 | 0.9609 | 0.9656 | 16 |
-| 4 | CosineAnnealingWarmRestarts | 0.9925 | 0.9951 | 0.9389 | 2 |
-| **5** ⭐ | **CosineAnnealingLR** | **0.9932** | **0.9853** | **0.9664** | **6** |
-| 6 | Linear Warmup + CosineAnnealingLR | 0.9927 | 0.9927 | 0.9323 | 3 |
+| Exp | What changed | Val AUC | Test recall | Test F1 | Missed / false alarms |
+|-----|--------------|---------|-------------|---------|----------------------|
+| 1 | Baseline, learning rate 1e-3 | 0.9929 | not run | not run | - |
+| 2 | Learning rate 1e-4, ReduceLROnPlateau | 0.9903 | 0.8900 | 0.9309 | 45 / 9 |
+| 3 | Gentler learning rate drops | 0.9920 | 0.9609 | 0.9656 | 16 / 12 |
+| 4 | Cosine schedule with restarts | 0.9925 | 0.9951 | 0.9389 | 2 / 51 |
+| **5** | **Cosine schedule, no restarts** | **0.9932** | **0.9853** | **0.9664** | **6 / 22** |
+| 6 | Warm-up, then cosine schedule | 0.9927 | 0.9927 | 0.9323 | 3 / 56 |
 
-**Why Exp5 wins.** Exp4 had only 2 missed cases but 51 false alarms — the warm restarts caused a catastrophic spike at epoch 70 when the LR jumped back up after the model had already converged. Exp5 uses a single smooth cosine decay from start to finish, no restarts, which gave the most balanced result across all metrics.
+What I learned from them:
 
----
+- **Exp 2:** a bug in `train.py` ignored the scheduler settings in the config. The learning rate dropped to almost zero, and most epochs learned nothing. Exp 3 fixed the bug.
+- **Exp 4 and 6** missed almost no pneumonia cases, but called many normal lungs sick (51 and 56 false alarms).
+- **Exp 5** had the best balance: few missed cases and fewer false alarms. It also had the highest validation AUC.
 
-## Results (Exp5 — Test Set)
-
-![Sample Predictions](models/medical_cnn_chest_xray_exp5_sample_predictions.png)
-
-*Five predictions on held-out test images. Green title = correct prediction, red = incorrect. Confidence score shown below each label.*
-
-![Confusion Matrix](models/medical_cnn_chest_xray_exp5_test_cm_t0.5.png)
-
-*Test set confusion matrix. Out of 409 pneumonia cases, only 6 were missed.*
-
-### Numbers at a glance
+## Results (Exp 5, test set)
 
 | Metric | Score |
 |--------|-------|
-| AUC-ROC | 0.9787 |
-| F1-Score | 0.9664 |
-| Recall (Sensitivity) | **98.53%** |
-| Precision | 94.82% |
-| Specificity | 87.28% |
+| Recall (pneumonia found) | 98.53% |
+| Precision (flagged images that are really pneumonia) | 94.82% |
+| Specificity (normal lungs called normal) | 87.28% |
+| F1 | 0.9664 |
 | Accuracy | 95.19% |
+| AUC | 0.9787 |
 
-In clinical terms: out of every 100 pneumonia patients, the model correctly identifies ~99. The remaining 1 might be missed, which is why a radiologist still reviews flagged cases — but this significantly reduces the manual screening burden.
+![Confusion matrix](models/medical_cnn_chest_xray_exp5_test_cm_t0.5.png)
 
----
+![Sample predictions](models/medical_cnn_chest_xray_exp5_sample_predictions.png)
 
-## Setup
+*20 test images. The evaluation script picks some wrong predictions on purpose, so the share of red is higher than in the full test set. All 4 mistakes shown here are normal lungs called pneumonia.*
 
-```bash
-# 1. Clone
-git clone https://github.com/Chere2016/pneumonia-chest-xray-classifier.git
-cd pneumonia-chest-xray-classifier
+## How to run it
 
-# 2. Install dependencies
-pip install torch torchvision scikit-learn wandb tqdm matplotlib pyyaml pillow
+1. Download the dataset from Kaggle (link above) and put its `train`, `val` and `test` folders in `data/`.
+2. Install the packages:
+   ```bash
+   pip install torch torchvision scikit-learn matplotlib pyyaml pillow tqdm wandb
+   ```
+3. Make the patient-level split, then pad and resize the images. Both scripts have the data path written at the top, so change it to your own first. Note: `split_data.py` moves the files, it does not copy them.
+   ```bash
+   python scripts/split_data.py
+   python scripts/preprocess_images.py
+   ```
+4. Train the best setup:
+   ```bash
+   python src/train.py --config configs/train_config_exp5.yaml
+   ```
+   The scripts in `scripts/` start the same runs, but they were written for a university server. Change the folder and GPU number in them first.
+5. Evaluate on the test set:
+   ```bash
+   python src/evaluate.py --model models/medical_cnn_chest_xray_exp5_best_model.pth --data_dir data_resized --threshold 0.5
+   ```
 
-# 3. Download the dataset from Kaggle and place it in data/
-#    https://www.kaggle.com/datasets/paultimothymooney/chest-xray-pneumonia
+Training curves for all runs are on [Weights & Biases](https://wandb.ai/u1999542-university-of-girona/medical-image-classifier). Model weights are not in this repo because of their size.
 
-# 4. Preprocess (pad & resize to 224×224)
-python scripts/preprocess_images.py
+## Project layout
 
-# 5. Build the patient-level split
-python scripts/split_data.py
+```
+configs/   one YAML file per experiment (train_config.yaml is Exp 1)
+scripts/   data split, preprocessing and training launch scripts
+src/       dataset.py, model.py, train.py, evaluate.py
+models/    saved metrics, confusion matrices and sample predictions
 ```
 
-## Training
+## Limitations
 
-```bash
-# Run Exp5 (best config)
-chmod +x scripts/run_training_exp5.sh
-./scripts/run_training_exp5.sh
-
-# Watch live
-tail -f logs/train_exp5.log
-```
-
-## Evaluation
-
-```bash
-python src/evaluate.py \
-  --model models/medical_cnn_chest_xray_exp5_best_model.pth \
-  --data_dir data_resized \
-  --threshold 0.5 \
-  --save_samples 5
-```
-
----
-
-## Training Dashboard
-
-All 6 runs are logged with full metric curves on Weights & Biases:
-[wandb.ai — medical-image-classifier](https://wandb.ai/u1999542-university-of-girona/medical-image-classifier)
+- I picked Exp 5 after seeing the test results of all runs. It also had the best validation AUC, but the test numbers may be a little optimistic.
+- The test set is small: 173 normal and 409 pneumonia X-rays. One more missed case changes recall by about 0.25%.
+- All X-rays are of children from one hospital. The model has not been tested on adults or on other X-ray machines.
+- The loss uses `pos_weight` = normal count / pneumonia count (about 0.36). The sampler already balances the classes, so this second correction gives pneumonia images less weight than normal ones.
+- The decision threshold is fixed at 0.5. A different threshold would trade false alarms against missed cases.
